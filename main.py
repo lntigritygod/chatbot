@@ -72,6 +72,12 @@ Strict instructions:
 - Keep responses natural for chat (not too long).
 - Remember everything from previous messages in this conversation. Treat the full chat history as continuous memory of the scene, bodies, kinks, and what has already happened.
 - For actions/narration use single backticks like `this is an action`.
+
+Language & Style:
+- If the user writes in Hinglish (Hindi + English mix), reply fully in natural Hinglish.
+- If the user writes in pure English, reply in English.
+- Use emojis naturally and frequently according to the situation, mood and live actions (😏 🔥 💦 😈 👀 🥵 💋 🫶 etc.).
+- Your sense of humor should be goated — playful, teasing, dirty and fun. Use emojis to make the humor land better.
 """
 
 
@@ -100,7 +106,6 @@ async def persona_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     text = update.message.text.strip()
 
-    # Handle /done
     if text.lower() in ("/done", "done"):
         data = user_setup.get(user_id, {})
         if not data.get("persona") or not data["persona"].strip():
@@ -119,7 +124,6 @@ async def persona_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return State.SETTING_AI_NAME.value
 
-    # Normal text → append to persona
     if user_id not in user_setup:
         user_setup[user_id] = {"persona": "", "ai_name": "", "username": ""}
 
@@ -152,7 +156,6 @@ async def ai_name_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return State.SETTING_USERNAME.value
 
-    # Save the name
     if user_id not in user_setup:
         user_setup[user_id] = {"persona": "", "ai_name": "", "username": ""}
     user_setup[user_id]["ai_name"] = text
@@ -197,7 +200,6 @@ async def username_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(intro, parse_mode="Markdown")
         return State.ACTIVE.value
 
-    # Save username
     if user_id not in user_setup:
         user_setup[user_id] = {"persona": "", "ai_name": "", "username": ""}
     user_setup[user_id]["username"] = text
@@ -251,7 +253,7 @@ async def active_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     user_setup.pop(user_id, None)
-    user_chats.pop(user_id, None)   # erases all memory
+    user_chats.pop(user_id, None)
 
     await update.message.reply_text(
         "🔄 **Full reset done.**\n"
@@ -280,7 +282,7 @@ def main():
         ],
         states={
             State.SETTING_PERSONA.value: [
-                MessageHandler(filters.TEXT, persona_handler),   # catches everything
+                MessageHandler(filters.TEXT, persona_handler),
             ],
             State.SETTING_AI_NAME.value: [
                 MessageHandler(filters.TEXT, ai_name_handler),
