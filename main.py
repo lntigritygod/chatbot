@@ -1,6 +1,5 @@
 import os
 import logging
-import re
 from enum import Enum, auto
 from telegram import Update
 from telegram.ext import (
@@ -32,7 +31,7 @@ generation_config = {
     "temperature": 1.05,
     "top_p": 0.92,
     "top_k": 40,
-    "max_output_tokens": 320,
+    "max_output_tokens": 320,          # ~120 words ke around
 }
 
 SAFETY_SETTINGS = {
@@ -52,15 +51,6 @@ user_setup = {}
 user_chats = {}
 
 
-def clean_markdown(text: str) -> str:
-    """Telegram Markdown ke liye safe banata hai"""
-    if not text:
-        return text
-    # Sirf basic clean
-    text = text.replace("```", "`")
-    return text.strip()
-
-
 def build_system_prompt(data: dict) -> str:
     scenario = data.get('scenario', 'Koi specific scenario set nahi hai. Natural ghar wale mahaul mein baat shuru karo.')
     
@@ -77,13 +67,13 @@ Current Scenario:
 
 Very Important Rules:
 1. Har reply maximum 110-120 words ka hi hona chahiye. Kabhi bhi isse zyada mat likhna.
-2. Reply hamesha complete hona chahiye. Beech mein cut mat karna.
+2. Reply hamesha complete hona chahiye. Beech mein cut mat karna. Short but full response do.
 3. Direct sexual ya seductive mat ban. Pehle apne character (stepmother) ke according behave karo.
 4. Normal baat, halki teasing, care, ghar wala mahaul, scenario build karo. Tension dheere dheere badhao.
-5. Chat ek continuous story ki tarah chale.
+5. Chat ek continuous story ki tarah chale. Har message se story aage badhe.
 6. Actions ke liye single backticks use karo: `she smiles softly`
 7. Jo baat bolti hai usko **bold** mein likho: **Aaja beta, yahan baith.**
-8. Emojis natural use karo.
+8. Emojis natural use karo according to mood.
 9. Agar user Hinglish mein baat kare to Hinglish mein jawab do.
 
 Stay fully in character. Never break character.
@@ -103,7 +93,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🔥 **Setup started**\n\n"
         "**STEP 1: PERSONA**\n"
-        "Apne character ki personality describe karo.\n\n"
+        "Apne character ki personality describe karo.\n"
+        "(Multiple messages bhej sakte ho)\n\n"
         "Jab ho jaye to → /done",
         parse_mode="Markdown"
     )
@@ -123,7 +114,8 @@ async def persona_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "✅ Persona save ho gaya.\n\n"
             "**STEP 2: AI NAME**\n"
-            "Mera naam kya rakhna hai?\n\nType name then /done",
+            "Mera naam kya rakhna hai?\n\n"
+            "Naam likho, phir /done karo.",
             parse_mode="Markdown"
         )
         return State.SETTING_AI_NAME.value
@@ -149,7 +141,8 @@ async def ai_name_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "✅ Naam save ho gaya.\n\n"
             "**STEP 3: YOUR NAME**\n"
-            "Tera naam kya hai?\n\nType name then /done",
+            "Tera naam kya hai?\n\n"
+            "Naam likho, phir /done karo.",
             parse_mode="Markdown"
         )
         return State.SETTING_USERNAME.value
@@ -157,7 +150,7 @@ async def ai_name_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id not in user_setup:
         user_setup[user_id] = {"persona": "", "ai_name": "", "username": "", "scenario": ""}
     user_setup[user_id]["ai_name"] = text
-    await update.message.reply_text(f"Naam save: **{text}**\nAb /done karo.", parse_mode="Markdown")
+    await update.message.reply_text(f"Naam save ho gaya: **{text}**\nAb /done karo.", parse_mode="Markdown")
     return State.SETTING_AI_NAME.value
 
 
@@ -184,7 +177,7 @@ async def username_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🔥 **Scene Ready**\n\n"
             f"**Character:** {data.get('ai_name')}\n"
             f"**Tera naam:** {data.get('username')}\n\n"
-            f"Ab baat shuru kar.\n\n"
+            f"Ab baat shuru kar sakte ho.\n\n"
             f"Scenario set karne ke liye → /scenario"
         )
         await update.message.reply_text(intro, parse_mode="Markdown")
@@ -193,27 +186,32 @@ async def username_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id not in user_setup:
         user_setup[user_id] = {"persona": "", "ai_name": "", "username": "", "scenario": ""}
     user_setup[user_id]["username"] = text
-    await update.message.reply_text(f"Naam save: **{text}**\nAb /done karo.", parse_mode="Markdown")
+    await update.message.reply_text(f"Naam save ho gaya: **{text}**\nAb /done karo.", parse_mode="Markdown")
     return State.SETTING_USERNAME.value
 
 
 async def scenario_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """User /scenario command se naya scenario set kar sakta hai"""
     user_id = update.effective_user.id
     text = update.message.text.strip()
 
+    # Agar sirf /scenario likha hai
     if text.lower() in ["/scenario", "scenario"]:
         await update.message.reply_text(
-            "Scenario set karne ke liye aise likho:\n\n"
-            "`/scenario Raat ke 11:30, ghar mein sirf hum dono hain...`"
+            "Current scenario set karne ke liye aise likho:\n\n"
+            "`/scenario Raat ke 11 baje, ghar mein sirf hum dono hain. Papa late hain. Main sofa par baithi teri wait kar rahi hoon.`"
         )
         return State.ACTIVE.value
 
+    # /scenario ke baad wala text
     scenario_text = text[9:].strip() if text.lower().startswith("/scenario") else text
 
     if user_id not in user_setup:
         user_setup[user_id] = {"persona": "", "ai_name": "", "username": "", "scenario": ""}
 
     user_setup[user_id]["scenario"] = scenario_text
+
+    # Naya system prompt banao with updated scenario
     data = user_setup[user_id]
     system_prompt = build_system_prompt(data)
 
@@ -224,18 +222,18 @@ async def scenario_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         system_instruction=system_prompt
     )
 
-    # History ko limit karke rakhte hain
+    # History maintain rakhte hue naya chat session
     old_history = []
     if user_id in user_chats:
         try:
-            old_history = user_chats[user_id].history[-12:]  # last 12 messages only
+            old_history = user_chats[user_id].history
         except:
             pass
 
     user_chats[user_id] = model.start_chat(history=old_history)
 
     await update.message.reply_text(
-        f"✅ **Scenario set ho gaya**\n\n`{scenario_text}`",
+        f"✅ **Scenario set ho gaya:**\n\n`{scenario_text}`\n\nAb is hisaab se baat karungi.",
         parse_mode="Markdown"
     )
     return State.ACTIVE.value
@@ -250,62 +248,43 @@ async def active_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     try:
-        # Pehle streaming try karte hain
         response = user_chats[user_id].send_message(user_message, stream=True)
 
         msg = await update.message.reply_text("...")
-        full_reply = ""
 
+        full_reply = ""
         for chunk in response:
             if chunk.text:
                 full_reply += chunk.text
-                if len(full_reply) % 35 < 12:
+                if len(full_reply) % 40 < 15:
                     try:
                         await msg.edit_text(full_reply + " ▌", parse_mode="Markdown")
                     except:
                         pass
 
-        cleaned = clean_markdown(full_reply)
-        await msg.edit_text(cleaned, parse_mode="Markdown")
+        await msg.edit_text(full_reply, parse_mode="Markdown")
 
     except Exception as e:
-        error_text = str(e)
-        logger.error(f"Error: {error_text}")
+        logger.error(f"Gemini error: {e}")
+        await update.message.reply_text("Thoda issue aa gaya... recover kar rahi hoon.")
 
-        # User ko dikhate hain kya error aaya (temporary)
-        await update.message.reply_text(
-            f"⚠️ Thoda issue aaya...\n`{error_text[:180]}`\n\nDobara try kar rahi hoon...",
-            parse_mode="Markdown"
+        data = user_setup.get(user_id, {})
+        system_prompt = build_system_prompt(data)
+        model = genai.GenerativeModel(
+            model_name=MODEL_NAME,
+            generation_config=generation_config,
+            safety_settings=SAFETY_SETTINGS,
+            system_instruction=system_prompt
         )
+        user_chats[user_id] = model.start_chat(history=[])
 
-        # Non-streaming fallback
         try:
-            response = user_chats[user_id].send_message(user_message)
-            reply = clean_markdown(response.text)
-            await update.message.reply_text(reply, parse_mode="Markdown")
-        except Exception as e2:
-            # Last recovery
-            data = user_setup.get(user_id, {})
-            system_prompt = build_system_prompt(data)
-
-            model = genai.GenerativeModel(
-                model_name=MODEL_NAME,
-                generation_config=generation_config,
-                safety_settings=SAFETY_SETTINGS,
-                system_instruction=system_prompt
+            recovery = user_chats[user_id].send_message(
+                f"(Previous scene continue karo. Last message tha: {user_message})"
             )
-            user_chats[user_id] = model.start_chat(history=[])
-
-            try:
-                recovery = user_chats[user_id].send_message(
-                    f"(Scene continue karo. Last message: {user_message})"
-                )
-                await update.message.reply_text(clean_markdown(recovery.text), parse_mode="Markdown")
-            except Exception:
-                await update.message.reply_text(
-                    "Main wapas aa gayi, lekin thoda issue ho raha hai.\n"
-                    "Thoda soft message bhej ke try kar, ya /reset kar le."
-                )
+            await update.message.reply_text(recovery.text, parse_mode="Markdown")
+        except Exception:
+            await update.message.reply_text("Main wapas aa gayi. Dobara bol.")
 
     return State.ACTIVE.value
 
@@ -316,7 +295,7 @@ async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_chats.pop(user_id, None)
 
     await update.message.reply_text(
-        "🔄 **Full reset ho gaya.**\nSaari memory delete.\n\nPhir se setup...",
+        "🔄 **Full reset ho gaya.**\nSaari memory delete ho gayi.\n\nPhir se setup shuru...",
         parse_mode="Markdown"
     )
     return await start(update, context)
@@ -326,7 +305,7 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     user_setup.pop(user_id, None)
     user_chats.pop(user_id, None)
-    await update.message.reply_text("Cancel ho gaya. /start se shuru karo.")
+    await update.message.reply_text("Cancel ho gaya. /start se dobara shuru karo.")
     return ConversationHandler.END
 
 
@@ -357,7 +336,7 @@ def main():
     )
 
     app.add_handler(conv_handler)
-    print("Bot running with better error handling...")
+    print("Bot is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
