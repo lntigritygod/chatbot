@@ -268,14 +268,7 @@ async def username_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_chats[user_id] = make_chat(data, [])
         await save_user(user_id)
 
-        intro = (
-            f"🔥 Scene is ready\n\n"
-            f"Persona: {data.get('persona', '...')[:150]}...\n"
-            f"My name: {data.get('ai_name', 'AI')}\n"
-            f"Your name: {data.get('username', 'User')}\n\n"
-            f"I'm ready. Start talking to me..."
-        )
-        await update.message.reply_text(intro)
+        await update.message.reply_text("✅ Saved. Start talking.")
         return ACTIVE
 
     data["username"] = text
@@ -294,7 +287,7 @@ async def chat_reply(update: Update, user_id: int, user_message: str):
 
     except Exception as e:
         logger.error(f"Gemini error: {e}")
-        await update.message.reply_text("Something broke... recovering the scene and memory...")
+        await update.message.reply_text("Something went wrong, restoring memory...")
 
         # Rebuild chat from memory (history is NOT lost)
         data = user_setup.get(user_id, {})
