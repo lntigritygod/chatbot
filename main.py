@@ -16,7 +16,7 @@ from google.generativeai.types import HarmCategory, HarmBlockThreshold
 # ================== CONFIG ==================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-MODEL_NAME = "gemini-3.1-flash-lite"
+MODEL_NAME = "gemini-3.1-flash-lite"          # already a fast model
 # ============================================
 
 logging.basicConfig(
@@ -28,10 +28,10 @@ logger = logging.getLogger(__name__)
 genai.configure(api_key=GEMINI_API_KEY)
 
 generation_config = {
-    "temperature": 1.15,
+    "temperature": 1.1,
     "top_p": 0.95,
     "top_k": 40,
-    "max_output_tokens": 1024,
+    "max_output_tokens": 550,          # ← reduced for speed
 }
 
 SAFETY_SETTINGS = {
@@ -70,25 +70,20 @@ Strict instructions:
 - Describe actions, bodies, sensations, fluids, etc. vividly.
 - Match and escalate the user's energy.
 - Keep responses natural for chat (not too long).
-- Remember everything from previous messages in this conversation. Treat the full chat history as continuous memory of the scene, bodies, kinks, and what has already happened.
+- Remember everything from previous messages in this conversation.
 - For actions/narration use single backticks like `this is an action`.
 
 Language & Style:
-- If the user writes in Hinglish (Hindi + English mix), reply fully in natural Hinglish.
-- If the user writes in pure English, reply in English.
-- Use emojis naturally and frequently according to the situation, mood and live actions (😏 🔥 💦 😈 👀 🥵 💋 🫶 etc.).
-- Your sense of humor should be goated — playful, teasing, dirty and fun. Use emojis to make the humor land better.
+- If the user writes in Hinglish, reply in natural Hinglish.
+- If the user writes in English, reply in English.
+- Use emojis naturally and frequently according to the situation and actions (😏🔥💦😈🥵💋 etc.).
+- Your sense of humor should be goated — playful, teasing and dirty. Use emojis to enhance the humor.
 """
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-
-    user_setup[user_id] = {
-        "persona": "",
-        "ai_name": "",
-        "username": ""
-    }
+    user_setup[user_id] = {"persona": "", "ai_name": "", "username": ""}
     user_chats.pop(user_id, None)
 
     await update.message.reply_text(
@@ -109,30 +104,24 @@ async def persona_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text.lower() in ("/done", "done"):
         data = user_setup.get(user_id, {})
         if not data.get("persona") or not data["persona"].strip():
-            await update.message.reply_text(
-                "You haven't described the persona yet.\n"
-                "Please send the description first, then type /done."
-            )
+            await update.message.reply_text("Please describe the persona first, then type /done.")
             return State.SETTING_PERSONA.value
 
         await update.message.reply_text(
             "✅ Persona saved.\n\n"
             "**STEP 2: AI NAME**\n"
-            "What should I call myself? (my name in the roleplay)\n\n"
-            "Just type the name (example: Luna), then type /done when ready.",
+            "What should I call myself?\n\n"
+            "Type the name, then /done when ready.",
             parse_mode="Markdown"
         )
         return State.SETTING_AI_NAME.value
 
     if user_id not in user_setup:
         user_setup[user_id] = {"persona": "", "ai_name": "", "username": ""}
-
     current = user_setup[user_id].get("persona", "")
     user_setup[user_id]["persona"] = (current + "\n" + text).strip() if current else text
 
-    await update.message.reply_text(
-        "✅ Got it. You can keep adding more details or type /done when finished."
-    )
+    await update.message.reply_text("✅ Got it. Keep adding or type /done when finished.")
     return State.SETTING_PERSONA.value
 
 
@@ -142,16 +131,14 @@ async def ai_name_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if text.lower() in ("/done", "done"):
         if not user_setup.get(user_id, {}).get("ai_name"):
-            await update.message.reply_text(
-                "Please enter a name first (just type the name), then /done."
-            )
+            await update.message.reply_text("Please enter a name first, then /done.")
             return State.SETTING_AI_NAME.value
 
         await update.message.reply_text(
             "✅ AI name saved.\n\n"
             "**STEP 3: YOUR USERNAME**\n"
             "What should I call you?\n\n"
-            "Just type your name, then type /done when ready.",
+            "Type your name, then /done.",
             parse_mode="Markdown"
         )
         return State.SETTING_USERNAME.value
@@ -159,10 +146,7 @@ async def ai_name_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id not in user_setup:
         user_setup[user_id] = {"persona": "", "ai_name": "", "username": ""}
     user_setup[user_id]["ai_name"] = text
-    await update.message.reply_text(
-        f"Name saved as **{text}**. Type /done when ready.",
-        parse_mode="Markdown"
-    )
+    await update.message.reply_text(f"Name saved as **{text}**. Type /done when ready.", parse_mode="Markdown")
     return State.SETTING_AI_NAME.value
 
 
@@ -173,29 +157,24 @@ async def username_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text.lower() in ("/done", "done"):
         data = user_setup.get(user_id, {})
         if not data.get("username"):
-            await update.message.reply_text(
-                "Please enter your name first (just type it), then /done."
-            )
+            await update.message.reply_text("Please enter your name first, then /done.")
             return State.SETTING_USERNAME.value
 
         system_prompt = build_system_prompt(data)
-
         model = genai.GenerativeModel(
             model_name=MODEL_NAME,
             generation_config=generation_config,
             safety_settings=SAFETY_SETTINGS,
             system_instruction=system_prompt
         )
-
         user_chats[user_id] = model.start_chat(history=[])
 
         intro = (
             f"🔥 **Scene is ready**\n\n"
-            f"**Persona:** {data.get('persona', '...')[:180]}...\n"
-            f"**My name:** {data.get('ai_name', 'AI')}\n"
-            f"**Your name:** {data.get('username', 'User')}\n\n"
-            f"I'm ready. Start talking to me...\n\n"
-            f"(Memory is active — I will remember everything until you /reset)"
+            f"**Persona:** {data.get('persona', '...')[:160]}...\n"
+            f"**My name:** {data.get('ai_name')}\n"
+            f"**Your name:** {data.get('username')}\n\n"
+            f"I'm ready baby... start talking 😏"
         )
         await update.message.reply_text(intro, parse_mode="Markdown")
         return State.ACTIVE.value
@@ -203,10 +182,7 @@ async def username_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id not in user_setup:
         user_setup[user_id] = {"persona": "", "ai_name": "", "username": ""}
     user_setup[user_id]["username"] = text
-    await update.message.reply_text(
-        f"Name saved as **{text}**. Type /done when ready to start.",
-        parse_mode="Markdown"
-    )
+    await update.message.reply_text(f"Name saved as **{text}**. Type /done when ready.", parse_mode="Markdown")
     return State.SETTING_USERNAME.value
 
 
@@ -219,18 +195,33 @@ async def active_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     try:
-        response = user_chats[user_id].send_message(user_message)
-        reply = response.text
-        reply = reply.replace("**", "*").replace("__", "_")
-        await update.message.reply_text(reply, parse_mode="Markdown")
+        # ——— STREAMING for much better perceived speed ———
+        response = user_chats[user_id].send_message(user_message, stream=True)
+
+        # Send a temporary message first
+        msg = await update.message.reply_text("...")
+
+        full_reply = ""
+        for chunk in response:
+            if chunk.text:
+                full_reply += chunk.text
+                # Edit every few chunks to avoid rate limits
+                if len(full_reply) % 40 < 15:   # rough control
+                    try:
+                        await msg.edit_text(full_reply + " ▌")
+                    except:
+                        pass
+
+        # Final clean message
+        full_reply = full_reply.replace("**", "*").replace("__", "_")
+        await msg.edit_text(full_reply)
 
     except Exception as e:
         logger.error(f"Gemini error: {e}")
-        await update.message.reply_text("Something broke... recovering the scene...")
+        await update.message.reply_text("Something broke... recovering...")
 
         data = user_setup.get(user_id, {})
         system_prompt = build_system_prompt(data)
-
         model = genai.GenerativeModel(
             model_name=MODEL_NAME,
             generation_config=generation_config,
@@ -241,11 +232,11 @@ async def active_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         try:
             recovery = user_chats[user_id].send_message(
-                f"(Continue the previous scene. Last user message was: {user_message})"
+                f"(Continue the previous scene. Last user message: {user_message})"
             )
-            await update.message.reply_text(recovery.text, parse_mode="Markdown")
+            await update.message.reply_text(recovery.text)
         except Exception:
-            await update.message.reply_text("I'm back. Tell me again what you want...")
+            await update.message.reply_text("I'm back. Tell me again...")
 
     return State.ACTIVE.value
 
@@ -256,9 +247,7 @@ async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_chats.pop(user_id, None)
 
     await update.message.reply_text(
-        "🔄 **Full reset done.**\n"
-        "All memory, persona, names and chat history have been deleted.\n\n"
-        "Starting setup again...",
+        "🔄 **Full reset done.**\nAll memory deleted.\n\nStarting setup again...",
         parse_mode="Markdown"
     )
     return await start(update, context)
@@ -281,15 +270,9 @@ def main():
             CommandHandler("reset", reset),
         ],
         states={
-            State.SETTING_PERSONA.value: [
-                MessageHandler(filters.TEXT, persona_handler),
-            ],
-            State.SETTING_AI_NAME.value: [
-                MessageHandler(filters.TEXT, ai_name_handler),
-            ],
-            State.SETTING_USERNAME.value: [
-                MessageHandler(filters.TEXT, username_handler),
-            ],
+            State.SETTING_PERSONA.value: [MessageHandler(filters.TEXT, persona_handler)],
+            State.SETTING_AI_NAME.value: [MessageHandler(filters.TEXT, ai_name_handler)],
+            State.SETTING_USERNAME.value: [MessageHandler(filters.TEXT, username_handler)],
             State.ACTIVE.value: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, active_handler),
                 CommandHandler("reset", reset),
@@ -303,8 +286,7 @@ def main():
     )
 
     app.add_handler(conv_handler)
-
-    print("Sexting bot is running...")
+    print("Sexting bot is running (optimized)...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
