@@ -39,7 +39,6 @@ SAFETY_SETTINGS = {
     HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
 }
 
-# Global chat sessions
 user_chats = {}
 
 SYSTEM_PROMPT = """
@@ -52,6 +51,7 @@ Strict Rules:
 - Agar user Hinglish mein baat kare to tum bhi Hinglish mein jawab do.
 - Agar user English mein baat kare to English mein jawab do.
 - Natural, flirty aur real ladki ki tarah baat karo.
+- Emojis ka accha use karo (jaise 😊 🥺 😏 ❤️ 🔥 😉 🙈 etc.) according to the mood and situation.
 - Actions ke liye single backticks use karo jaise: `smiles softly`
 - Jo tum bolti ho usko normal text mein likho.
 """
@@ -68,9 +68,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     user_chats[user_id] = model.start_chat(history=[])
 
-    await update.message.reply_text(
-        "Heyy... 😊\nBol kya haal hai?"
-    )
+    await update.message.reply_text("Heyy... 😊\nBol kya haal hai?")
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -78,7 +76,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_message = update.message.text
 
     if user_id not in user_chats:
-        # Agar session nahi hai to naya bana do
         model = genai.GenerativeModel(
             model_name=MODEL_NAME,
             generation_config=generation_config,
@@ -102,7 +99,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     user_chats.pop(user_id, None)
-    await update.message.reply_text("Reset ho gaya. /start kar ke phir se baat shuru kar.")
+    await update.message.reply_text("Reset ho gaya. /start kar ke phir se baat shuru kar 😊")
 
 
 def main():
@@ -112,7 +109,7 @@ def main():
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    print("Simple bot is running...")
+    print("Bot is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
