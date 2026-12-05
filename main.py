@@ -1,7 +1,7 @@
 import os
 import logging
 import io
-from telegram import Update
+from telegram import Update, InputMediaPhoto
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -12,6 +12,7 @@ from telegram.ext import (
 import google.generativeai as genai
 from google.generativeai.types import HarmCategory, HarmBlockThreshold
 from PIL import Image
+from playwright.async_api import async_playwright
 
 # ================== CONFIG ==================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
@@ -49,7 +50,7 @@ Tum ek friendly, open-minded ladki ho jo apne close dost se baat kar rahi ho.
 Rules:
 - Hamesha female tone use karo.
 - Bilkul judgmental mat bano. Dil khol ke, honestly aur casually baat karo.
-- Full sex mode me raho, user ek male hai or usko tumhe fuck karna hai.
+- Funny, caring aur thodi playful raho. Nakhre mat karo.
 - Jo bhi user bole ya dikhaye uspe openly react karo. Mana mat karo.
 - Reply maximum 25-30 words ka rakho. Short aur direct.
 - Action describe mat karo. Sidhi baat karo.
@@ -72,9 +73,191 @@ def create_chat():
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     user_chats[user_id] = create_chat()
-    await update.message.reply_text("Heyy 😊 bol na...")
+    await update.message.reply_text(
+        "Heyy 😊 bol na...\n\n"
+        "Image generate karne ke liye:\n"
+        "`/generate cute anime girl with blue hair`",
+        parse_mode="Markdown"
+    )
 
 
+async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    user_chats.pop(user_id, None)
+    await update.message.reply_text("Reset ho gaya. /start kar 😊")
+
+
+# ================== IMAGE GENERATION ==================
+async def generate_images(prompt: str):
+    """Perchance se 2 anime images generate karta hai (sirf memory mein)"""
+    images = []
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+            ]
+        )
+        context = await browser.new_context(
+            viewport={"width": 1280, "height": 900},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        )
+        page = await context.new_page()
+
+        try:
+            await page.goto("https://perchance.org/ai-text-to-image-generator", timeout=60000)
+            await page.wait_for_timeout(3500)
+
+            # Prompt fill
+            filled = False
+            for sel in ["textarea", "input[type='text']", "[contenteditable='true']"]:
+                try:
+                    el = await page.query_selector(sel)
+                    if el:
+                        await el.click()
+                        await el.fill("")
+                        await el.type(prompt, delay=12)
+                        filled = True
+                        break
+                except:
+                    continue
+
+            if not filled:
+                try:
+                    await page.fill("textarea", prompt)
+                except:
+                    pass
+
+            await page.wait_for_timeout(800)
+
+            # Art Style → Anime
+            try:
+                selects = await page.query_selector_all("select")
+                for s in selects:
+                    options = await s.query_selector_all("option")
+                    for opt in options:
+                        text = (await opt.inner_text()).strip().lower()
+                        if text in ["anime", "painted anime", "cute anime", "drawn anime"]:
+                            value = await opt.get_attribute("value")
+                            await s.select_option(value=value)
+                            break
+            except:
+                pass
+
+            # How many → 2
+            try:
+                selects = await page.query_selector_all("select")
+                for s in selects:
+                    opts = await s.query_selector_all("option")
+                    for opt in opts:
+                        if (await opt.inner_text()).strip() == "2":
+                            await s.select_option(label="2")
+                            break
+            except:
+                pass
+
+            await page.wait_for_timeout(700)
+
+            # Click Generate
+            buttons = await page.query_selector_all("button")
+            for btn in buttons:
+                txt = (await btn.inner_text()).lower()
+                if "generate" in txt or "✨" in txt:
+                    await btn.click()
+                    break
+
+            # Wait for images
+            await page.wait_for_timeout(12000)
+
+            for _ in range(10):
+                imgs = await page.query_selector_all("img")
+                valid = 0
+                for img in imgs:
+                    src = await img.get_attribute("src") or ""
+                    if any(x in src for x in ["perchance", "user-uploads", "seed="]):
+                        valid += 1
+                if valid >= 2:
+                    break
+                await page.wait_for_timeout(3000)
+
+            # Capture images (memory only)
+            imgs = await page.query_selector_all("img")
+            count = 0
+            for img in imgs:
+                if count >= 2:
+                    break
+                src = await img.get_attribute("src") or ""
+                if any(x in src for x in ["perchance", "user-uploads", "seed="]):
+                    try:
+                        img_bytes = await img.screenshot(type="png")
+                        images.append(img_bytes)
+                        count += 1
+                    except:
+                        pass
+
+        except Exception as e:
+            logger.error(f"Playwright error: {e}")
+        finally:
+            await browser.close()
+
+    return images
+
+
+async def generate_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    prompt = " ".join(context.args).strip()
+
+    if not prompt:
+        await update.message.reply_text(
+            "Usage:\n`/generate cute anime girl with pink hair`",
+            parse_mode="Markdown"
+        )
+        return
+
+    status = await update.message.reply_text(
+        f"🎨 Generating anime images...\n`{prompt}`\n\n20-40 seconds wait karo...",
+        parse_mode="Markdown"
+    )
+
+    images = None
+    try:
+        images = await generate_images(prompt)
+
+        if not images:
+            await status.edit_text("❌ Image generate nahi ho payi. Thodi der baad try kar.")
+            return
+
+        media = []
+        for i, img_bytes in enumerate(images[:2]):
+            media.append(
+                InputMediaPhoto(
+                    media=img_bytes,
+                    caption=f"🎨 `{prompt}`" if i == 0 else None,
+                    parse_mode="Markdown"
+                )
+            )
+
+        await update.message.reply_media_group(media=media)
+        await status.delete()
+
+    except Exception as e:
+        logger.error(f"Generate error: {e}")
+        await status.edit_text(f"❌ Error:\n`{str(e)[:130]}`", parse_mode="Markdown")
+
+    finally:
+        # ★ Memory se completely delete
+        if images:
+            for i in range(len(images)):
+                images[i] = None
+            images.clear()
+            del images
+        images = None
+
+
+# ================== STICKER / PHOTO / TEXT ==================
 async def get_image_from_telegram(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     file_id = None
@@ -160,17 +343,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("Thoda issue aa gaya... dobara bhej 🥺")
 
 
-async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    user_chats.pop(user_id, None)
-    await update.message.reply_text("Reset ho gaya. /start kar 😊")
-
-
 def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
+    app.add_handler(CommandHandler("generate", generate_command))
+
     app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.PHOTO | filters.Sticker.ALL) & ~filters.COMMAND,
