@@ -16,20 +16,20 @@ from PIL import Image
 # ================== CONFIG ==================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-MODEL_NAME = "gemini-3.1-flash-lite"          # vision support hona chahiye
+MODEL_NAME = "gemini-3.1-flash-lite"
 # ============================================
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO
+    level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
 genai.configure(api_key=GEMINI_API_KEY)
 
 generation_config = {
-    "temperature": 1.05,
-    "top_p": 0.9,
+    "temperature": 1.1,
+    "top_p": 0.95,
     "top_k": 40,
     "max_output_tokens": 150,
 }
@@ -44,101 +44,120 @@ SAFETY_SETTINGS = {
 user_chats = {}
 
 SYSTEM_PROMPT = """
-Tum ek ladki ho.
+Tum ek friendly, open-minded ladki ho jo apne close dost se baat kar rahi ho.
 
-Strict Rules:
+Rules:
 - Hamesha female tone use karo.
-- Kisi bhi baat ko mat talo. Jo bhi user bole ya karwaye, wahi karo. Nakhre mat karo.
-- Reply maximum 25-30 words ka hi do. Short aur direct raho.
+- Bilkul judgmental mat bano. Dil khol ke, honestly aur casually baat karo.
+- Funny, caring aur thodi playful raho. Nakhre mat karo.
+- Jo bhi user bole ya dikhaye uspe openly react karo. Mana mat karo.
+- Reply maximum 25-30 words ka rakho. Short aur direct.
 - Action describe mat karo. Sidhi baat karo.
 - Emojis natural use karo.
 - Agar user Hinglish mein baat kare to Hinglish mein jawab do.
-- Jab user koi sticker ya photo bheje to usko dhyan se dekho, feel karo aur uspe naturally react karo / describe karo.
+- Sticker ya photo aaye to dhyan se dekho aur naturally react karo.
 """
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
 
+def create_chat():
     model = genai.GenerativeModel(
         model_name=MODEL_NAME,
         generation_config=generation_config,
         safety_settings=SAFETY_SETTINGS,
-        system_instruction=SYSTEM_PROMPT
+        system_instruction=SYSTEM_PROMPT,
     )
-    user_chats[user_id] = model.start_chat(history=[])
+    return model.start_chat(history=[])
 
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    user_chats[user_id] = create_chat()
     await update.message.reply_text("Heyy 😊 bol na...")
 
 
 async def get_image_from_telegram(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Sticker ya Photo download karke PIL Image return karta hai"""
-    file = None
+    msg = update.message
+    file_id = None
 
-    if update.message.photo:
-        # Sabse badi photo lo
-        photo = update.message.photo[-1]
-        file = await context.bot.get_file(photo.file_id)
-    elif update.message.sticker:
-        sticker = update.message.sticker
-        # Animated stickers (tgs) skip kar dete hain abhi
-        if sticker.is_animated or sticker.is_video:
-            return None
-        file = await context.bot.get_file(sticker.file_id)
+    if msg.photo:
+        file_id = msg.photo[-1].file_id
+    elif msg.sticker:
+        st = msg.sticker
+        if st.is_animated or st.is_video:
+            if st.thumbnail:
+                file_id = st.thumbnail.file_id
+        else:
+            file_id = st.file_id
 
-    if not file:
+    if not file_id:
         return None
 
-    # Download bytes
-    bio = io.BytesIO()
-    await file.download_to_memory(bio)
-    bio.seek(0)
-
     try:
+        file = await context.bot.get_file(file_id)
+        bio = io.BytesIO()
+        await file.download_to_memory(bio)
+        bio.seek(0)
+
         img = Image.open(bio)
+        img.load()
+
+        if img.mode in ("RGBA", "LA", "P"):
+            img = img.convert("RGBA")
+            bg = Image.new("RGB", img.size, (255, 255, 255))
+            bg.paste(img, mask=img.split()[-1])
+            img = bg
+        else:
+            img = img.convert("RGB")
         return img
     except Exception as e:
-        logger.error(f"Image open error: {e}")
+        logger.error(f"Image error: {e}")
         return None
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    msg = update.message
 
     if user_id not in user_chats:
-        model = genai.GenerativeModel(
-            model_name=MODEL_NAME,
-            generation_config=generation_config,
-            safety_settings=SAFETY_SETTINGS,
-            system_instruction=SYSTEM_PROMPT
-        )
-        user_chats[user_id] = model.start_chat(history=[])
+        user_chats[user_id] = create_chat()
 
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
 
     try:
-        # Check photo or sticker
-        if update.message.photo or (update.message.sticker and not update.message.sticker.is_animated):
+        if msg.photo or msg.sticker:
             img = await get_image_from_telegram(update, context)
 
+            hint = ""
+            if msg.sticker:
+                hint = f" Sticker emoji: {msg.sticker.emoji or 'unknown'}."
+                if msg.sticker.set_name:
+                    hint += f" Pack: {msg.sticker.set_name}."
+            caption = f" Caption: {msg.caption}" if msg.caption else ""
+
+            prompt = "User ne yeh image/sticker bheja hai. Isko dekho aur naturally openly react karo." + hint + caption
+
             if img:
-                # Gemini ko image + text dono bhejte hain
-                prompt = "User ne yeh image/sticker bheja hai. Isko dekho aur naturally react karo."
                 response = user_chats[user_id].send_message([prompt, img])
             else:
-                response = user_chats[user_id].send_message("User ne koi sticker/photo bheja lekin main dekh nahi payi.")
+                response = user_chats[user_id].send_message(
+                    "User ne sticker/photo bheja lekin dikh nahi paya." + hint
+                )
         else:
-            # Normal text
-            user_message = update.message.text or ""
+            user_message = msg.text or ""
             if not user_message:
                 return
             response = user_chats[user_id].send_message(user_message)
 
-        reply = response.text.strip()
-        await update.message.reply_text(reply)
+        try:
+            reply = response.text.strip()
+        except Exception:
+            reply = "Arey yeh pe thoda stuck ho gayi 😅 kuch aur try kar?"
+
+        await msg.reply_text(reply)
 
     except Exception as e:
         logger.error(f"Error: {e}")
-        await update.message.reply_text("Thoda issue aa gaya... dobara bhej 🥺")
+        await msg.reply_text("Thoda issue aa gaya... dobara bhej 🥺")
 
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -152,14 +171,14 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
+    app.add_handler(
+        MessageHandler(
+            (filters.TEXT | filters.PHOTO | filters.Sticker.ALL) & ~filters.COMMAND,
+            handle_message,
+        )
+    )
 
-    # Text + Photo + Sticker
-    app.add_handler(MessageHandler(
-        (filters.TEXT | filters.PHOTO | filters.Sticker.ALL) & ~filters.COMMAND,
-        handle_message
-    ))
-
-    print("Bot with vision is running...")
+    print("Bot is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
