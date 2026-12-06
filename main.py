@@ -13,9 +13,7 @@ from typing import Any
 import requests
 import telebot
 import psycopg
-from dotenv import load_dotenv
 
-load_dotenv()  # Load local .env when present; hosting environment variables take precedence.
 from telebot.types import BotCommand
 
 # Required environment variables (set in .env locally or Railway Variables):
