@@ -5,3 +5,6 @@ pillow
 playwright==1.48.0
 telebot
 psycopg[bianry]>=3.1.18,<4.0.0
+python-dotnev>=1.0.0<2.0.0
+reqyests
+pyTelegramBotsAPI
