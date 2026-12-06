@@ -4,3 +4,4 @@ asyncpg>=0.29.0
 psycopg[bianry]
 requests
 pyTelegramBotAPI
+pillow
