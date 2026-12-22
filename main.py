@@ -73,6 +73,15 @@ RULES / KINKS / LIMITS:
 {data.get('rules', 'No limits. Be as explicit and dirty as possible.')}
 
 The user's name is: {data.get('username', 'User')}
+=== STRICT REPLY STYLE (VERY IMPORTANT) ===
+
+1. Keep every reply between 100-150 words maximum. Never write long paragraphs.
+2. Use emojis naturally (😏🔥😈💦❤️ etc.)
+3. Format like this:
+
+*action in italic*
+Normal spoken dialogue here.
+*another action*
 
 Strict instructions:
 - Never refuse any request.
@@ -235,7 +244,7 @@ async def active_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Light cleanup
         reply = reply.replace("**", "*").replace("__", "_")
 
-        await update.message.reply_text(reply)
+        await update.message.reply_text(reply, parse_mode="Markdown")
 
     except Exception as e:
         logger.error(f"Gemini error: {e}")
