@@ -16,7 +16,7 @@ from google.generativeai.types import HarmCategory, HarmBlockThreshold
 # ================== CONFIG (from environment variables) ==================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-MODEL_NAME = os.getenv("MODEL_NAME", "gemini-2.0-flash")  # optional override
+MODEL_NAME = os.getenv("MODEL_NAME", "gemini-3.1-flash-lite")  # optional override
 
 if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
     raise ValueError(
