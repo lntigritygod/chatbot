@@ -5,3 +5,4 @@ psycopg[bianry]
 requests
 pyTelegramBotAPI
 pillow
+psycopg2-binary==2.9.9
