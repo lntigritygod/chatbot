@@ -1,8 +1,3 @@
 python-telegram-bot==21.6
 google-generativeai==0.8.3
-asyncpg>=0.29.0
-psycopg[bianry]
-requests
-pyTelegramBotAPI
-pillow
-psycopg2-binary==2.9.9
+psycopg[binary]>=3.2.0
