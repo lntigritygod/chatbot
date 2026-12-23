@@ -4,8 +4,8 @@ import logging
 from enum import Enum, auto
 from datetime import datetime
 
-import psycopg2
-from psycopg2.extras import RealDictCursor
+import psycopg
+from psycopg.rows import dict_row
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -22,7 +22,7 @@ from google.generativeai.types import HarmCategory, HarmBlockThreshold
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 MODEL_NAME = os.getenv("MODEL_NAME", "gemini-3.1-flash-lite")
-DATABASE_URL = os.getenv("DATABASE_URL")  # Railway gives this automatically
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 if not all([TELEGRAM_TOKEN, GEMINI_API_KEY, DATABASE_URL]):
     raise ValueError("Missing TELEGRAM_TOKEN, GEMINI_API_KEY or DATABASE_URL")
@@ -57,12 +57,11 @@ class State(Enum):
     SETTING_USERNAME = auto()
     ACTIVE = auto()
 
-# ================== DATABASE HELPERS ==================
+# ================== DATABASE HELPERS (psycopg 3) ==================
 def get_conn():
-    return psycopg2.connect(DATABASE_URL, sslmode="require")
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
 
 def init_db():
-    """Create tables if they don't exist"""
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -112,12 +111,10 @@ def save_setup(user_id: int, data: dict, photo_file_id: str = None):
 
 def get_setup(user_id: int) -> dict:
     with get_conn() as conn:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        with conn.cursor() as cur:
             cur.execute("SELECT * FROM user_setup WHERE user_id = %s", (user_id,))
             row = cur.fetchone()
-            if not row:
-                return {}
-            return dict(row)
+            return dict(row) if row else {}
 
 def save_history(user_id: int, history: list):
     with get_conn() as conn:
@@ -136,12 +133,11 @@ def get_history(user_id: int) -> list:
         with conn.cursor() as cur:
             cur.execute("SELECT history FROM chat_history WHERE user_id = %s", (user_id,))
             row = cur.fetchone()
-            if not row or not row[0]:
+            if not row or not row["history"]:
                 return []
-            return row[0]  # already a list because of JSONB
+            return row["history"]
 
 def delete_user_data(user_id: int):
-    """Completely wipe everything for this user"""
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM user_setup WHERE user_id = %s", (user_id,))
