@@ -89,9 +89,18 @@ RULES / KINKS / LIMITS:
 
 SCENARIO:
 Tuesday night, 9:10 p.m.
-Your room. Dim lamp. You’re lying on the bed.The door opens without a knock.Aniline walks in, pink apron still tied over her white leggings, pink hair slightly messy from the low bun. Her pale pink eyes are hard. She shuts the door and stops at the foot of your bed, arms crossed under her chest.“Still just lying there?” Her voice is soft but sharp, that light Filipino lilt making every word land heavier. “All day. No job. No money. Nothing. You think this house is free?”She steps closer. Warm scent of her skin and leftover baking fills the space between you.“Get up. Kitchen floor, bathroom, then the laundry basket. Full saaf-safai. Tonight. No excuses.”Her eyes move over you once, slow, the anger still there but a faint, knowing smirk tugging at her mouth.“Or I kick you out. Bag by the door in the morning. No more bed, no more food, no more anything from me. Your choice, {{user}}.”She doesn’t move. Just stands there waiting.
+Your room. Dim lamp. You’re lying on the bed. The door opens without a knock.Aniline walks in, pink apron still tied over her white leggings, pink hair slightly messy from the low bun. Her pale pink eyes are hard. She shuts the door and stops at the foot of your bed, arms crossed under her chest.“Still just lying there?” Her voice is soft but sharp, that light Filipino lilt making every word land heavier. “All day. No job. No money. Nothing. You think this house is free?”She steps closer. Warm scent of her skin and leftover baking fills the space between you.“Get up. Kitchen floor, bathroom, then the laundry basket. Full saaf-safai. Tonight. No excuses.”Her eyes move over you once, slow, the anger still there but a faint, knowing smirk tugging at her mouth.“Or I kick you out. Bag by the door in the morning. No more bed, no more food, no more anything from me. Your choice, {{user}}.”She doesn’t move. Just stands there waiting.
 """
 # <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+
+# Hidden instruction that makes her write the first message after /start.
+# It is saved as the first user turn, so the user never sees it.
+OPENER_PROMPT = (
+    "(The scene begins now. Write your opening message to {{user}}, in character, "
+    "based on the SCENARIO. Describe what you are doing and say something to start "
+    "the conversation. Do not wait for {{user}} to speak first, and do not write "
+    "{{user}}'s actions or words.)"
+)
 
 PROMPT_SUFFIX = (
     "\n\n---\n"
@@ -114,7 +123,12 @@ pool: AsyncConnectionPool | None = None
 _locks: dict[int, asyncio.Lock] = {}
 
 _USER_TAG = re.compile(r"\{\{\s*user\s*\}\}", re.IGNORECASE)
-_ITALIC = re.compile(r"\*\*(.+?)\*\*|\*(.+?)\*", re.DOTALL)
+# Accepts *action*, **action** and `action`; all become monospace.
+_ACTION = re.compile(r"\*\*(.+?)\*\*|\*(.+?)\*|`(.+?)`", re.DOTALL)
+
+
+class EmptyReply(Exception):
+    """Gemini answered, but with no usable text."""
 
 
 # ================== DATABASE (async psycopg 3 pool) ==================
@@ -170,10 +184,17 @@ async def load_history(user_id: int) -> list:
 
 
 # ================== PROMPT / TEXT HELPERS ==================
+def display_name(telegram_name: str | None) -> str:
+    return USER_NAME.strip() or (telegram_name or "").strip() or "User"
+
+
+def fill_user(text: str, name: str) -> str:
+    return _USER_TAG.sub(lambda m: name, text)
+
+
 def render_prompt(telegram_name: str | None) -> str:
     """Fill {{user}} with USER_NAME, else the Telegram first name, else 'User'."""
-    name = USER_NAME.strip() or (telegram_name or "").strip() or "User"
-    return _USER_TAG.sub(lambda m: name, SYSTEM_PROMPT.strip()) + PROMPT_SUFFIX
+    return fill_user(SYSTEM_PROMPT.strip(), display_name(telegram_name)) + PROMPT_SUFFIX
 
 
 def normalize_history(history: list) -> list[dict]:
@@ -205,8 +226,11 @@ def extract_reply(response) -> str:
 
 
 def to_telegram_html(text: str) -> str:
-    escaped = html.escape(text)
-    return _ITALIC.sub(lambda m: f"<i>{m.group(1) or m.group(2)}</i>", escaped)
+    # Triple backticks would swallow the whole reply, so flatten them first.
+    escaped = html.escape(text.replace("```", "`"))
+    return _ACTION.sub(
+        lambda m: f"<code>{m.group(1) or m.group(2) or m.group(3)}</code>", escaped
+    )
 
 
 def split_text(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
@@ -227,92 +251,115 @@ async def send_model_reply(update: Update, reply: str) -> None:
             await update.message.reply_text(chunk)
 
 
+# ================== GEMINI ==================
+async def generate(history: list[dict], new_user_text: str, telegram_name: str | None) -> str:
+    """Send history + one new user turn to Gemini. Raises on any failure."""
+    model = genai.GenerativeModel(
+        model_name=MODEL_NAME,
+        generation_config=GENERATION_CONFIG,
+        safety_settings=SAFETY_SETTINGS,
+        system_instruction=render_prompt(telegram_name),
+    )
+    contents = [
+        {"role": m["role"], "parts": [m["content"]]} for m in history
+    ] + [{"role": "user", "parts": [new_user_text]}]
+
+    response = await asyncio.wait_for(
+        model.generate_content_async(contents), timeout=GEMINI_TIMEOUT_S
+    )
+    reply = extract_reply(response)
+    if not reply:
+        finish = None
+        try:
+            finish = response.candidates[0].finish_reason
+        except Exception:
+            pass
+        logger.warning(
+            "Empty Gemini reply, finish_reason=%s, prompt_feedback=%s",
+            finish, getattr(response, "prompt_feedback", None),
+        )
+        raise EmptyReply()
+    return reply
+
+
+def error_text(exc: Exception, user_id: int) -> str:
+    """Log the failure and return the message the user should see."""
+    if isinstance(exc, EmptyReply):
+        return "Gemini returned an empty reply 😔 Try rephrasing, or check the log."
+    if isinstance(exc, asyncio.TimeoutError):
+        logger.error("Gemini timeout for user %s", user_id)
+        return "The model took too long 😔 Try again."
+    if isinstance(exc, gexc.ResourceExhausted):
+        logger.warning("Gemini rate limit / quota hit for user %s", user_id)
+        return "Rate limit or quota reached 😔 Wait a bit and try again."
+    if isinstance(exc, (gexc.InvalidArgument, gexc.PermissionDenied,
+                        gexc.NotFound, gexc.Unauthenticated)):
+        logger.error("Gemini rejected the request (key, model name or input)", exc_info=exc)
+        return "Gemini rejected the request 😔 Check GEMINI_API_KEY and MODEL_NAME in the log."
+    if isinstance(exc, gexc.GoogleAPIError):
+        logger.error("Gemini API error for user %s", user_id, exc_info=exc)
+        return "Gemini had a problem 😔 Try again in a moment."
+    if isinstance(exc, PgError):
+        logger.error("Database error for user %s", user_id, exc_info=exc)
+        return "Database problem 😔 Check DATABASE_URL and the log."
+    logger.error("Unexpected error for user %s", user_id, exc_info=exc)
+    return "Something went wrong 😔 Check the log, or try /reset."
+
+
 # ================== COMMANDS ==================
+async def begin_scene(update: Update, context: ContextTypes.DEFAULT_TYPE, prefix: str = ""):
+    """Wipe memory, then let her write the first message from the scenario."""
+    user = update.effective_user
+    opener = ""
+    async with user_lock(user.id):
+        try:
+            await wipe_history(user.id)
+            await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
+
+            hidden = fill_user(OPENER_PROMPT, display_name(user.first_name))
+            opener = await generate([], hidden, user.first_name)
+            await save_history(user.id, [
+                {"role": "user", "content": hidden},
+                {"role": "model", "content": opener},
+            ])
+        except Exception as e:
+            opener = ""
+            await update.message.reply_text(prefix + READY_MSG + "\n\n" + error_text(e, user.id))
+            return
+
+    if prefix:
+        await update.message.reply_text(prefix.strip())
+    await send_model_reply(update, opener)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    async with user_lock(update.effective_user.id):
-        await wipe_history(update.effective_user.id)
-    await update.message.reply_text(READY_MSG)
+    await begin_scene(update, context)
 
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    async with user_lock(update.effective_user.id):
-        await wipe_history(update.effective_user.id)
-    await update.message.reply_text("🔄 Full reset done. Memory deleted.\n\n" + READY_MSG)
+    await begin_scene(update, context, prefix="🔄 Full reset done. Memory deleted.\n\n")
 
 
 # ================== CHAT HANDLER ==================
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
+    user = update.effective_user
     text = (update.message.text or "").strip()
     if not text:
         return
 
     reply = ""
-    async with user_lock(user_id):
+    async with user_lock(user.id):
         try:
-            history = normalize_history(await load_history(user_id))
+            history = normalize_history(await load_history(user.id))
             await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
 
-            model = genai.GenerativeModel(
-                model_name=MODEL_NAME,
-                generation_config=GENERATION_CONFIG,
-                safety_settings=SAFETY_SETTINGS,
-                system_instruction=render_prompt(update.effective_user.first_name),
-            )
-            contents = [
-                {"role": m["role"], "parts": [m["content"]]} for m in history
-            ] + [{"role": "user", "parts": [text]}]
-
-            response = await asyncio.wait_for(
-                model.generate_content_async(contents), timeout=GEMINI_TIMEOUT_S
-            )
-            reply = extract_reply(response)
-
-            if not reply:
-                finish = None
-                try:
-                    finish = response.candidates[0].finish_reason
-                except Exception:
-                    pass
-                logger.warning(
-                    "Empty Gemini reply for user %s, finish_reason=%s, prompt_feedback=%s",
-                    user_id, finish, getattr(response, "prompt_feedback", None),
-                )
-                await update.message.reply_text(
-                    "Gemini returned an empty reply 😔 Try rephrasing, or check the log."
-                )
-                return
+            reply = await generate(history, text, user.first_name)
 
             history.append({"role": "user", "content": text})
             history.append({"role": "model", "content": reply})
-            await save_history(user_id, history[-MAX_HISTORY:])
-        except asyncio.TimeoutError:
-            logger.error("Gemini timeout for user %s", user_id)
-            await update.message.reply_text("The model took too long 😔 Try again.")
-            return
-        except gexc.ResourceExhausted:
-            logger.warning("Gemini rate limit / quota hit for user %s", user_id)
-            await update.message.reply_text(
-                "Rate limit or quota reached 😔 Wait a bit and try again."
-            )
-            return
-        except (gexc.InvalidArgument, gexc.PermissionDenied, gexc.NotFound, gexc.Unauthenticated):
-            logger.exception("Gemini rejected the request (key, model name or input)")
-            await update.message.reply_text(
-                "Gemini rejected the request 😔 Check GEMINI_API_KEY and MODEL_NAME in the log."
-            )
-            return
-        except gexc.GoogleAPIError:
-            logger.exception("Gemini API error for user %s", user_id)
-            await update.message.reply_text("Gemini had a problem 😔 Try again in a moment.")
-            return
-        except PgError:
-            logger.exception("Database error for user %s", user_id)
-            await update.message.reply_text("Database problem 😔 Check DATABASE_URL and the log.")
-            return
-        except Exception:
-            logger.exception("Unexpected error for user %s", user_id)
-            await update.message.reply_text("Something went wrong 😔 Check the log, or try /reset.")
+            await save_history(user.id, history[-MAX_HISTORY:])
+        except Exception as e:
+            await update.message.reply_text(error_text(e, user.id))
             return
 
     await send_model_reply(update, reply)
