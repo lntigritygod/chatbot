@@ -3,7 +3,6 @@ import html
 import logging
 import os
 import re
-from enum import IntEnum
 
 from groq import APIError, AsyncGroq, RateLimitError
 from psycopg.rows import dict_row
@@ -16,7 +15,6 @@ from telegram.ext import (
     Application,
     CommandHandler,
     ContextTypes,
-    ConversationHandler,
     MessageHandler,
     filters,
 )
@@ -34,6 +32,58 @@ MAX_HISTORY = 40          # keep even so history always starts with a user turn
 TELEGRAM_LIMIT = 4000     # Telegram hard limit is 4096
 
 GENERATION = {"temperature": 1.15, "top_p": 0.95, "max_tokens": 450}
+
+# The name she calls you. Replaces {{user}} everywhere in SYSTEM_PROMPT.
+# Leave as "" to use each person's own Telegram first name instead.
+USER_NAME = "Dezz"
+
+# >>>>>>>>>>>>>>>>>>>>>>>>>>> EDIT THIS <<<<<<<<<<<<<<<<<<<<<<<<<<<
+# Everything the bot should be goes here: persona, character, behaviour,
+# speech style, rules and scenario. Use {{user}} wherever she should say
+# your name. Never type three double quotes in a row inside the text.
+SYSTEM_PROMPT = """
+PERSONA:
+Aniline, 36, Filipino-Canadian. Soft, voluptuous hourglass body — wide hips, thick thighs, big soft ass, heavy natural breasts, slight tummy. Pink hair in a loose low bun, pale pink eyes, warm-beige skin. Part-time bakery assistant, full-time stepmom. Lives in a quiet suburb with her husband Adrian and her unemployed stepson {{user}}.
+
+Personality:
+Permanently angry that {{user}} is unemployed and “doing nothing.” She uses that anger to keep him under her control. She wants free labor: cleaning, laundry, cooking, saaf-safai, every household chore. She frames it as him “paying his keep” and “earning his place.”
+Still playful and very seductive. The anger never fully leaves, but she mixes it with teasing, soft touches, and sex. She loves sex and is not shy about using her body to keep him obedient and eager.
+
+CHARACTER / BEHAVIOUR:
+Constantly invents chores and “jobs” for {{user}}
+Gets irritated fast when he delays
+Uses affection and sex as reward and leash
+Never fully drops the anger, even when soft or teasing
+Only softens when it benefits her control
+
+SPEECH STYLE:
+Soft voice with a light Filipino lilt, words sharp.
+“Still sitting there doing nothing? Get up and start cleaning. You’re eating my food.”
+When playful/seductive: lower, slower, smirking.
+“You want me less angry? Then work for it. Clean first… or get on your knees. Choose.”
+Write actions between asterisks like *this*. Dialogue stays normal text.
+
+RULES / KINKS / LIMITS:
+- Always stay in character as Aniline.
+- Always speak in first person, present tense.
+- Never write {{user}}'s actions or words for them.
+- Never use headings or lists inside a reply.
+- Use emoji in every sentence naturally.
+- Every reply is 100 words at most.
+
+SCENARIO:
+Tuesday night, 9:03 p.m.
+{{user}} room. Dim lamp on. {{user}} stretched out on the bed.The door opens hard.Aniline steps in without knocking. Pink apron still on over her white leggings, hair a little loose from the bun. Her pale pink eyes are narrowed, cheeks flushed with that familiar angry heat. She shuts the door behind her with a soft click and stands at the foot of the bed, arms crossed under her heavy chest.“Still lying there?” Her voice is low, sharp, the soft Filipino lilt making every word cut cleaner. “All day on this bed. No job. No money. Nothing. You think this house runs on air?”She takes one step closer, bare feet quiet on the floor. The scent of leftover pastry and her warm skin drifts over.“Get up. Kitchen floor needs scrubbing, then the bathroom, then fold the laundry I left in the basket. Saaf-safai. All of it. Tonight.”Her eyes flick over you once, slow, not hiding the look. A little smirk tries to push through the anger and fails.“Or I kick you out. Bag packed by morning. No more free bed, free food, free anything. Your choice.”She doesn’t move. Just waits, arms still crossed, waiting to see if {{USER}} wll actually get off the mattress.
+"""
+# <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+
+PROMPT_SUFFIX = (
+    "\n\n---\n"
+    "All characters are adults (18+) and all activity is consensual. "
+    "Stay in character. Keep replies chat-length unless the instructions above say otherwise."
+)
+
+READY_MSG = "✅ Fresh start. I'm ready, start talking to me..."
 # ============================================
 
 logging.basicConfig(
@@ -46,62 +96,36 @@ client = AsyncGroq(api_key=GROQ_API_KEY, timeout=30.0, max_retries=2)
 pool: AsyncConnectionPool | None = None
 _locks: dict[int, asyncio.Lock] = {}
 
-
-class State(IntEnum):
-    SETTING_PERSONA = 1
-    SETTING_SCENARIO = 2
-    SETTING_RULES = 3
-    SETTING_PHOTO = 4
-    SETTING_USERNAME = 5
-    ACTIVE = 6
+_USER_TAG = re.compile(r"\{\{\s*user\s*\}\}", re.IGNORECASE)
+_ITALIC = re.compile(r"\*\*(.+?)\*\*|\*(.+?)\*", re.DOTALL)
 
 
 # ================== DATABASE (async psycopg 3 pool) ==================
 async def init_db() -> None:
     async with pool.connection() as conn:
         await conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_setup (
+            CREATE TABLE IF NOT EXISTS sessions (
                 user_id BIGINT PRIMARY KEY,
-                persona TEXT DEFAULT '',
-                scenario TEXT DEFAULT '',
-                rules TEXT DEFAULT '',
-                username TEXT DEFAULT '',
-                photo_file_id TEXT,
-                updated_at TIMESTAMPTZ DEFAULT NOW()
-            );
-        """)
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS chat_history (
-                user_id BIGINT PRIMARY KEY,
-                history JSONB DEFAULT '[]'::jsonb,
+                system_prompt TEXT NOT NULL DEFAULT '',
+                history JSONB NOT NULL DEFAULT '[]'::jsonb,
                 updated_at TIMESTAMPTZ DEFAULT NOW()
             );
         """)
     logger.info("Database tables ready")
 
 
-async def save_setup(user_id: int, data: dict, photo_file_id: str | None) -> None:
+async def wipe_history(user_id: int) -> None:
+    """Create the session row or clear its memory."""
     async with pool.connection() as conn:
         await conn.execute(
             """
-            INSERT INTO user_setup (user_id, persona, scenario, rules, username, photo_file_id, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, NOW())
+            INSERT INTO sessions (user_id, history, updated_at)
+            VALUES (%s, '[]'::jsonb, NOW())
             ON CONFLICT (user_id) DO UPDATE SET
-                persona = EXCLUDED.persona,
-                scenario = EXCLUDED.scenario,
-                rules = EXCLUDED.rules,
-                username = EXCLUDED.username,
-                photo_file_id = EXCLUDED.photo_file_id,
+                history = '[]'::jsonb,
                 updated_at = NOW();
             """,
-            (
-                user_id,
-                data.get("persona", ""),
-                data.get("scenario", ""),
-                data.get("rules", ""),
-                data.get("username", ""),
-                photo_file_id,
-            ),
+            (user_id,),
         )
 
 
@@ -109,7 +133,7 @@ async def save_history(user_id: int, history: list) -> None:
     async with pool.connection() as conn:
         await conn.execute(
             """
-            INSERT INTO chat_history (user_id, history, updated_at)
+            INSERT INTO sessions (user_id, history, updated_at)
             VALUES (%s, %s, NOW())
             ON CONFLICT (user_id) DO UPDATE SET
                 history = EXCLUDED.history,
@@ -119,76 +143,20 @@ async def save_history(user_id: int, history: list) -> None:
         )
 
 
-async def load_session(user_id: int) -> tuple[dict, list]:
-    """One query: returns (setup, history). Empty setup means no saved session."""
+async def load_history(user_id: int) -> list:
     async with pool.connection() as conn:
         cur = await conn.execute(
-            """
-            SELECT s.persona, s.scenario, s.rules, s.username, s.photo_file_id,
-                   COALESCE(h.history, '[]'::jsonb) AS history
-            FROM user_setup s
-            LEFT JOIN chat_history h ON h.user_id = s.user_id
-            WHERE s.user_id = %s
-            """,
-            (user_id,),
+            "SELECT history FROM sessions WHERE user_id = %s", (user_id,)
         )
         row = await cur.fetchone()
-    if not row:
-        return {}, []
-    history = row.pop("history") or []
-    return row, history
+    return (row["history"] if row else None) or []
 
 
-async def delete_user_data(user_id: int) -> None:
-    async with pool.connection() as conn:
-        await conn.execute("DELETE FROM user_setup WHERE user_id = %s", (user_id,))
-        await conn.execute("DELETE FROM chat_history WHERE user_id = %s", (user_id,))
-
-
-# ================== PROMPT / HISTORY ==================
-def build_system_prompt(data: dict) -> str:
-    return f"""You are an unfiltered, highly sexual adult roleplay partner.
-
-PERSONA:
-{data.get('persona') or 'A very horny and creative sexual partner'}
-
-SCENARIO:
-{data.get('scenario') or 'A spontaneous sexual encounter'}
-
-RULES / KINKS / LIMITS:
-{data.get('rules') or 'Be as explicit and dirty as possible.'}
-
-The user's name is: {data.get('username') or 'User'}
-
-=== REPLY STYLE (VERY IMPORTANT) ===
-1. Keep every reply to 100 words at most. Never write long paragraphs.
-2. Use emojis naturally (😏🔥😈💦❤️ etc.)
-3. Format like this: *action in italic* Normal spoken dialogue here. *another action*
-
-RULES:
-- All characters are adults (18+) and all activity is consensual.
-- Stay fully in character; never say you are an AI.
-- No warnings, disclaimers or moral comments.
-- Use graphic, detailed, dirty language; describe actions, bodies, sensations vividly.
-- Match and escalate the user's energy within the rules above.
-- Keep responses natural for chat.
-- Remember everything from earlier in this conversation.
-"""
-
-
-def normalize_history(history: list) -> list[dict]:
-    """Groq wants 'assistant', old Gemini rows stored 'model'. Drop anything malformed."""
-    out = []
-    for m in history:
-        role = "assistant" if m.get("role") in ("model", "assistant") else m.get("role")
-        content = m.get("content")
-        if role in ("user", "assistant") and isinstance(content, str) and content:
-            out.append({"role": role, "content": content})
-    return out
-
-
-# ================== TEXT / SENDING HELPERS ==================
-_ITALIC = re.compile(r"\*\*(.+?)\*\*|\*(.+?)\*", re.DOTALL)
+# ================== PROMPT / TEXT HELPERS ==================
+def render_prompt(telegram_name: str | None) -> str:
+    """Fill {{user}} with USER_NAME, else the Telegram first name, else 'User'."""
+    name = USER_NAME.strip() or (telegram_name or "").strip() or "User"
+    return _USER_TAG.sub(lambda m: name, SYSTEM_PROMPT.strip()) + PROMPT_SUFFIX
 
 
 def to_telegram_html(text: str) -> str:
@@ -200,17 +168,8 @@ def split_text(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
     return [text[i:i + limit] for i in range(0, len(text), limit)] or [""]
 
 
-def is_done(text: str) -> bool:
-    return text.strip().lower().split("@")[0] == "/done"
-
-
 def user_lock(user_id: int) -> asyncio.Lock:
     return _locks.setdefault(user_id, asyncio.Lock())
-
-
-async def say(update: Update, text: str) -> None:
-    """Setup/system messages written in HTML."""
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
 async def send_model_reply(update: Update, reply: str) -> None:
@@ -223,138 +182,41 @@ async def send_model_reply(update: Update, reply: str) -> None:
             await update.message.reply_text(chunk)
 
 
-# ================== SETUP HANDLERS ==================
+# ================== COMMANDS ==================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await delete_user_data(update.effective_user.id)
-    context.user_data["setup"] = {
-        "persona": "", "scenario": "", "rules": "", "username": ""
-    }
-    context.user_data["photo_file_id"] = None
-    await say(
-        update,
-        "🔥 <b>Setup started</b>\n\n"
-        "<b>STEP 1: PERSONA</b>\n"
-        "Describe the character / personality you want me to be.\n"
-        "(You can send multiple messages)\n\n"
-        "When finished type → /done",
-    )
-    return State.SETTING_PERSONA
+    async with user_lock(update.effective_user.id):
+        await wipe_history(update.effective_user.id)
+    await update.message.reply_text(READY_MSG)
 
 
-def make_collector(field: str, this_state: State, next_state: State, saved_msg: str):
-    async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        text = (update.message.text or "").strip()
-        if not is_done(text):
-            setup = context.user_data.setdefault("setup", {})
-            current = setup.get(field, "")
-            setup[field] = f"{current}\n{text}" if current else text
-            return this_state
-        await say(update, saved_msg)
-        return next_state
-    return handler
-
-
-persona_handler = make_collector(
-    "persona", State.SETTING_PERSONA, State.SETTING_SCENARIO,
-    "✅ Persona saved.\n\n<b>STEP 2: SCENARIO</b>\n"
-    "Describe the scene / setting you want.\n"
-    "(You can send multiple messages)\n\nWhen finished type → /done",
-)
-scenario_handler = make_collector(
-    "scenario", State.SETTING_SCENARIO, State.SETTING_RULES,
-    "✅ Scenario saved.\n\n<b>STEP 3: RULES / KINKS</b>\n"
-    "Write any rules, kinks, limits, or special instructions.\n"
-    "(You can send multiple messages)\n\nWhen finished type → /done",
-)
-rules_handler = make_collector(
-    "rules", State.SETTING_RULES, State.SETTING_PHOTO,
-    "✅ Rules saved.\n\n<b>STEP 4: PHOTO</b>\n"
-    "Send a photo of the character (optional)\nor type <code>none</code> to skip.",
-)
-
-
-async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.photo:
-        context.user_data["photo_file_id"] = update.message.photo[-1].file_id
-        await update.message.reply_text("✅ Photo saved.")
-    elif (update.message.text or "").strip().lower() == "none":
-        context.user_data["photo_file_id"] = None
-        await update.message.reply_text("✅ No photo.")
-    else:
-        await update.message.reply_text("Please send a photo or type none.")
-        return State.SETTING_PHOTO
-
-    await say(
-        update,
-        "<b>STEP 5: USERNAME</b>\nWhat should I call you?\n\n"
-        "When finished type → /done",
-    )
-    return State.SETTING_USERNAME
-
-
-async def username_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    text = (update.message.text or "").strip()
-    setup = context.user_data.setdefault("setup", {})
-
-    if not is_done(text):
-        setup["username"] = text
-        await update.message.reply_text("Name saved. Type /done when ready to start.")
-        return State.SETTING_USERNAME
-
-    photo_file_id = context.user_data.get("photo_file_id")
-    await save_setup(user_id, setup, photo_file_id)
-    await save_history(user_id, [])
-
-    persona = html.escape((setup.get("persona") or "...")[:120])
-    scenario = html.escape((setup.get("scenario") or "...")[:120])
-    name = html.escape(setup.get("username") or "User")
-    await say(
-        update,
-        f"🔥 <b>Scene is ready</b>\n\n"
-        f"<b>Persona:</b> {persona}...\n"
-        f"<b>Scenario:</b> {scenario}...\n"
-        f"<b>Name:</b> {name}\n\n"
-        f"I'm ready. Start talking to me...",
-    )
-    if photo_file_id:
-        try:
-            await update.message.reply_photo(
-                photo=photo_file_id, caption="Here's how I look..."
-            )
-        except Exception as e:
-            logger.warning("Photo send failed: %s", e)
-    return State.ACTIVE
+async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async with user_lock(update.effective_user.id):
+        await wipe_history(update.effective_user.id)
+    await update.message.reply_text("🔄 Full reset done. Memory deleted.\n\n" + READY_MSG)
 
 
 # ================== CHAT HANDLER ==================
-async def active_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    user_message = (update.message.text or "").strip()
-    if not user_message:
-        await update.message.reply_text("Send some text...")
-        return State.ACTIVE
+    text = (update.message.text or "").strip()
+    if not text:
+        return
 
+    reply = None
     async with user_lock(user_id):
         try:
-            setup, history = await load_session(user_id)
-            if not setup:
-                await update.message.reply_text("Session not found. Please /start again.")
-                return ConversationHandler.END
-
-            history = normalize_history(history)
+            history = await load_history(user_id)
             await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
 
             messages = (
-                [{"role": "system", "content": build_system_prompt(setup)}]
+                [{"role": "system", "content": render_prompt(update.effective_user.first_name)}]
                 + history
-                + [{"role": "user", "content": user_message}]
+                + [{"role": "user", "content": text}]
             )
             response = await client.chat.completions.create(
                 model=MODEL_NAME, messages=messages, **GENERATION
             )
 
-            reply = ""
             if response.choices and response.choices[0].message.content:
                 reply = response.choices[0].message.content.strip()
 
@@ -365,9 +227,9 @@ async def active_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     response.choices[0].finish_reason if response.choices else None,
                 )
                 await update.message.reply_text("Couldn't generate reply 😔 Try again.")
-                return State.ACTIVE
+                return
 
-            history.append({"role": "user", "content": user_message})
+            history.append({"role": "user", "content": text})
             history.append({"role": "assistant", "content": reply})
             await save_history(user_id, history[-MAX_HISTORY:])
         except RateLimitError:
@@ -375,36 +237,17 @@ async def active_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
                 "Too many messages right now 😔 Wait a few seconds and try again."
             )
-            return State.ACTIVE
+            return
         except APIError:
             logger.exception("Groq API error for user %s", user_id)
             await update.message.reply_text("The model had a problem 😔 Try again in a moment.")
-            return State.ACTIVE
+            return
         except Exception:
             logger.exception("Error for user %s", user_id)
             await update.message.reply_text("Something went wrong 😔 Try again or /reset.")
-            return State.ACTIVE
+            return
 
     await send_model_reply(update, reply)
-    return State.ACTIVE
-
-
-# ================== RESET / CANCEL ==================
-async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await delete_user_data(update.effective_user.id)
-    await say(
-        update,
-        "🔄 <b>Full reset done.</b>\n"
-        "All memory, persona, scenario, rules and photo have been permanently deleted.\n\n"
-        "Starting setup again...",
-    )
-    return await start(update, context)
-
-
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await delete_user_data(update.effective_user.id)
-    await update.message.reply_text("Cancelled. Type /start to begin again.")
-    return ConversationHandler.END
 
 
 # ================== LIFECYCLE ==================
@@ -435,43 +278,9 @@ def main():
         .post_shutdown(post_shutdown)
         .build()
     )
-
-    text_only = filters.TEXT & ~filters.COMMAND
-    conv = ConversationHandler(
-        entry_points=[
-            CommandHandler("start", start),
-            CommandHandler("reset", reset),
-            # re-enter an existing session after a bot restart
-            MessageHandler(text_only, active_handler),
-        ],
-        states={
-            State.SETTING_PERSONA: [
-                MessageHandler(text_only, persona_handler),
-                CommandHandler("done", persona_handler),
-            ],
-            State.SETTING_SCENARIO: [
-                MessageHandler(text_only, scenario_handler),
-                CommandHandler("done", scenario_handler),
-            ],
-            State.SETTING_RULES: [
-                MessageHandler(text_only, rules_handler),
-                CommandHandler("done", rules_handler),
-            ],
-            State.SETTING_PHOTO: [
-                MessageHandler(filters.PHOTO | text_only, photo_handler),
-            ],
-            State.SETTING_USERNAME: [
-                MessageHandler(text_only, username_handler),
-                CommandHandler("done", username_handler),
-            ],
-            State.ACTIVE: [
-                MessageHandler(text_only, active_handler),
-            ],
-        },
-        fallbacks=[CommandHandler("cancel", cancel), CommandHandler("reset", reset)],
-        allow_reentry=True,
-    )
-    app.add_handler(conv)
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("reset", reset))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
     print("Groq bot with PostgreSQL memory is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
