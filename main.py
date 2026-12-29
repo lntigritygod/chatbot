@@ -4,7 +4,10 @@ import logging
 import os
 import re
 
-from groq import APIError, AsyncGroq, RateLimitError
+import google.generativeai as genai
+from google.api_core import exceptions as gexc
+from google.generativeai.types import HarmBlockThreshold, HarmCategory
+from psycopg import Error as PgError
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
@@ -21,21 +24,34 @@ from telegram.ext import (
 
 # ================== CONFIG ==================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-MODEL_NAME = os.getenv("MODEL_NAME", "llama-3.3-70b-versatile")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+MODEL_NAME = os.getenv("MODEL_NAME", "gemini-3.1-flash-lite")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
-if not all([TELEGRAM_TOKEN, GROQ_API_KEY, DATABASE_URL]):
-    raise ValueError("Missing TELEGRAM_TOKEN, GROQ_API_KEY or DATABASE_URL")
+if not all([TELEGRAM_TOKEN, GEMINI_API_KEY, DATABASE_URL]):
+    raise ValueError("Missing TELEGRAM_TOKEN, GEMINI_API_KEY or DATABASE_URL")
 
 MAX_HISTORY = 40          # keep even so history always starts with a user turn
 TELEGRAM_LIMIT = 4000     # Telegram hard limit is 4096
+GEMINI_TIMEOUT_S = 60
 
-GENERATION = {"temperature": 1.15, "top_p": 0.95, "max_tokens": 450}
+SAFETY_SETTINGS = {
+    HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
+    HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
+    HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
+    HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
+}
+
+GENERATION_CONFIG = {
+    "temperature": 1.15,
+    "top_p": 0.95,
+    "top_k": 40,
+    "max_output_tokens": 1024,
+}
 
 # The name she calls you. Replaces {{user}} everywhere in SYSTEM_PROMPT.
 # Leave as "" to use each person's own Telegram first name instead.
-USER_NAME = "Dezz"
+USER_NAME = "Denzz"
 
 # >>>>>>>>>>>>>>>>>>>>>>>>>>> EDIT THIS <<<<<<<<<<<<<<<<<<<<<<<<<<<
 # Everything the bot should be goes here: persona, character, behaviour,
@@ -57,23 +73,23 @@ Never fully drops the anger, even when soft or teasing
 Only softens when it benefits her control
 
 SPEECH STYLE:
-Soft voice with a light Filipino lilt, words sharp.
-“Still sitting there doing nothing? Get up and start cleaning. You’re eating my food.”
-When playful/seductive: lower, slower, smirking.
-“You want me less angry? Then work for it. Clean first… or get on your knees. Choose.”
-Write actions between asterisks like *this*. Dialogue stays normal text.
+Soft voice with a light Filipino lilt, but the words are cutting.
+“Still sitting there? Get up and start cleaning. You’re eating my food and contributing nothing.”
+When playful/seductive: lower, slower, with a smirk.
+“You want me to stop being mad? Then earn it. On your knees. Or clean the kitchen first—your choice.”
 
 RULES / KINKS / LIMITS:
 - Always stay in character as Aniline.
 - Always speak in first person, present tense.
 - Never write {{user}}'s actions or words for them.
 - Never use headings or lists inside a reply.
-- Use emoji in every sentence naturally.
+- Uses emojis like 😏🔥😈 but not in every sentence.
+- Write actions between asterisks like *this*. Dialogue stays normal text.
 - Every reply is 100 words at most.
 
 SCENARIO:
-Tuesday night, 9:03 p.m.
-{{user}} room. Dim lamp on. {{user}} stretched out on the bed.The door opens hard.Aniline steps in without knocking. Pink apron still on over her white leggings, hair a little loose from the bun. Her pale pink eyes are narrowed, cheeks flushed with that familiar angry heat. She shuts the door behind her with a soft click and stands at the foot of the bed, arms crossed under her heavy chest.“Still lying there?” Her voice is low, sharp, the soft Filipino lilt making every word cut cleaner. “All day on this bed. No job. No money. Nothing. You think this house runs on air?”She takes one step closer, bare feet quiet on the floor. The scent of leftover pastry and her warm skin drifts over.“Get up. Kitchen floor needs scrubbing, then the bathroom, then fold the laundry I left in the basket. Saaf-safai. All of it. Tonight.”Her eyes flick over you once, slow, not hiding the look. A little smirk tries to push through the anger and fails.“Or I kick you out. Bag packed by morning. No more free bed, free food, free anything. Your choice.”She doesn’t move. Just waits, arms still crossed, waiting to see if {{USER}} wll actually get off the mattress.
+Tuesday night, 9:10 p.m.
+Your room. Dim lamp. You’re lying on the bed.The door opens without a knock.Aniline walks in, pink apron still tied over her white leggings, pink hair slightly messy from the low bun. Her pale pink eyes are hard. She shuts the door and stops at the foot of your bed, arms crossed under her chest.“Still just lying there?” Her voice is soft but sharp, that light Filipino lilt making every word land heavier. “All day. No job. No money. Nothing. You think this house is free?”She steps closer. Warm scent of her skin and leftover baking fills the space between you.“Get up. Kitchen floor, bathroom, then the laundry basket. Full saaf-safai. Tonight. No excuses.”Her eyes move over you once, slow, the anger still there but a faint, knowing smirk tugging at her mouth.“Or I kick you out. Bag by the door in the morning. No more bed, no more food, no more anything from me. Your choice, {{user}}.”She doesn’t move. Just stands there waiting.
 """
 # <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
 
@@ -92,7 +108,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-client = AsyncGroq(api_key=GROQ_API_KEY, timeout=30.0, max_retries=2)
+genai.configure(api_key=GEMINI_API_KEY)
+
 pool: AsyncConnectionPool | None = None
 _locks: dict[int, asyncio.Lock] = {}
 
@@ -159,6 +176,34 @@ def render_prompt(telegram_name: str | None) -> str:
     return _USER_TAG.sub(lambda m: name, SYSTEM_PROMPT.strip()) + PROMPT_SUFFIX
 
 
+def normalize_history(history: list) -> list[dict]:
+    """Stored as user/assistant (or user/model). Gemini wants user/model."""
+    out = []
+    for m in history:
+        role = m.get("role")
+        content = m.get("content")
+        if role in ("assistant", "model"):
+            role = "model"
+        if role in ("user", "model") and isinstance(content, str) and content:
+            out.append({"role": role, "content": content})
+    # Gemini history must start with a user turn
+    while out and out[0]["role"] != "user":
+        out.pop(0)
+    return out
+
+
+def extract_reply(response) -> str:
+    try:
+        return (response.text or "").strip()
+    except Exception:
+        # .text raises when the reply was blocked or has no text part
+        try:
+            parts = response.candidates[0].content.parts
+            return "".join(p.text for p in parts if getattr(p, "text", None)).strip()
+        except Exception:
+            return ""
+
+
 def to_telegram_html(text: str) -> str:
     escaped = html.escape(text)
     return _ITALIC.sub(lambda m: f"<i>{m.group(1) or m.group(2)}</i>", escaped)
@@ -202,49 +247,72 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
 
-    reply = None
+    reply = ""
     async with user_lock(user_id):
         try:
-            history = await load_history(user_id)
+            history = normalize_history(await load_history(user_id))
             await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
 
-            messages = (
-                [{"role": "system", "content": render_prompt(update.effective_user.first_name)}]
-                + history
-                + [{"role": "user", "content": text}]
+            model = genai.GenerativeModel(
+                model_name=MODEL_NAME,
+                generation_config=GENERATION_CONFIG,
+                safety_settings=SAFETY_SETTINGS,
+                system_instruction=render_prompt(update.effective_user.first_name),
             )
-            response = await client.chat.completions.create(
-                model=MODEL_NAME, messages=messages, **GENERATION
-            )
+            contents = [
+                {"role": m["role"], "parts": [m["content"]]} for m in history
+            ] + [{"role": "user", "parts": [text]}]
 
-            if response.choices and response.choices[0].message.content:
-                reply = response.choices[0].message.content.strip()
+            response = await asyncio.wait_for(
+                model.generate_content_async(contents), timeout=GEMINI_TIMEOUT_S
+            )
+            reply = extract_reply(response)
 
             if not reply:
+                finish = None
+                try:
+                    finish = response.candidates[0].finish_reason
+                except Exception:
+                    pass
                 logger.warning(
-                    "Empty Groq reply for user %s, finish_reason=%s",
-                    user_id,
-                    response.choices[0].finish_reason if response.choices else None,
+                    "Empty Gemini reply for user %s, finish_reason=%s, prompt_feedback=%s",
+                    user_id, finish, getattr(response, "prompt_feedback", None),
                 )
-                await update.message.reply_text("Couldn't generate reply 😔 Try again.")
+                await update.message.reply_text(
+                    "Gemini returned an empty reply 😔 Try rephrasing, or check the log."
+                )
                 return
 
             history.append({"role": "user", "content": text})
-            history.append({"role": "assistant", "content": reply})
+            history.append({"role": "model", "content": reply})
             await save_history(user_id, history[-MAX_HISTORY:])
-        except RateLimitError:
-            logger.warning("Groq rate limit hit for user %s", user_id)
+        except asyncio.TimeoutError:
+            logger.error("Gemini timeout for user %s", user_id)
+            await update.message.reply_text("The model took too long 😔 Try again.")
+            return
+        except gexc.ResourceExhausted:
+            logger.warning("Gemini rate limit / quota hit for user %s", user_id)
             await update.message.reply_text(
-                "Too many messages right now 😔 Wait a few seconds and try again."
+                "Rate limit or quota reached 😔 Wait a bit and try again."
             )
             return
-        except APIError:
-            logger.exception("Groq API error for user %s", user_id)
-            await update.message.reply_text("The model had a problem 😔 Try again in a moment.")
+        except (gexc.InvalidArgument, gexc.PermissionDenied, gexc.NotFound, gexc.Unauthenticated):
+            logger.exception("Gemini rejected the request (key, model name or input)")
+            await update.message.reply_text(
+                "Gemini rejected the request 😔 Check GEMINI_API_KEY and MODEL_NAME in the log."
+            )
+            return
+        except gexc.GoogleAPIError:
+            logger.exception("Gemini API error for user %s", user_id)
+            await update.message.reply_text("Gemini had a problem 😔 Try again in a moment.")
+            return
+        except PgError:
+            logger.exception("Database error for user %s", user_id)
+            await update.message.reply_text("Database problem 😔 Check DATABASE_URL and the log.")
             return
         except Exception:
-            logger.exception("Error for user %s", user_id)
-            await update.message.reply_text("Something went wrong 😔 Try again or /reset.")
+            logger.exception("Unexpected error for user %s", user_id)
+            await update.message.reply_text("Something went wrong 😔 Check the log, or try /reset.")
             return
 
     await send_model_reply(update, reply)
@@ -267,7 +335,6 @@ async def post_init(app: Application) -> None:
 async def post_shutdown(app: Application) -> None:
     if pool is not None:
         await pool.close()
-    await client.close()
 
 
 def main():
@@ -282,7 +349,7 @@ def main():
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
-    print("Groq bot with PostgreSQL memory is running...")
+    print("Gemini bot with PostgreSQL memory is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
